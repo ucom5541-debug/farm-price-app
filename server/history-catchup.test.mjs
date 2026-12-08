@@ -1,0 +1,27 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import {planHistoryCatchUp} from './history-catchup.mjs';
+const baseline=JSON.parse(fs.readFileSync(new URL('./price-history.json',import.meta.url),'utf8'));
+const crops=['shallot','kale','pakchoi','chili','coriander','cucumber','longbean','celery','morningglory','cabbage'];
+const day=n=>new Date(Date.parse(baseline.at(-1).date+'T00:00:00Z')+n*86400000).toISOString().slice(0,10);
+const makeDay=date=>crops.map((crop,i)=>({schemaVersion:3,recordType:'market_append',crop,name:crop,eventId:'synthetic-test-'+date+'-'+i,date,timestamp:date+'T01:00:00Z',markets:[{market:'test'}]}));
+// Synthetic rows are used only in memory. Never write them into price history.
+const a=makeDay(day(1)), b=makeDay(day(3));
+const all=[...baseline,...a,...b], opts={asOf:day(3)};
+test('complete backlog with missing day, no fabricated data',()=>{const x=planHistoryCatchUp(baseline,all,opts);assert.equal(x.appended,20);assert.deepEqual(x.gaps,[{from:day(2),to:day(2),days:1}]);assert.deepEqual(x.candidate,all);});
+test('one complete day',()=>assert.equal(planHistoryCatchUp(baseline,[...baseline,...a],opts).appended,10));
+test('no changes means no deploy',()=>assert.equal(planHistoryCatchUp(baseline,baseline,opts).status,'no_changes'));
+const reject=(name,rows,o=opts)=>test(name,()=>assert.throws(()=>planHistoryCatchUp(baseline,rows,o)));
+reject('partial day',all.slice(0,-1));
+reject('truncated baseline',baseline.slice(0,-1));
+reject('changed baseline',[{...all[0],crop:'bad'},...all.slice(1)]);
+reject('duplicate event ID',[...all.slice(0,-1),{...all.at(-1),eventId:all.at(-2).eventId}]);
+reject('duplicate crop',[...all.slice(0,-1),{...all.at(-1),crop:all.at(-2).crop}]);
+reject('invalid timestamp',[...all.slice(0,-1),{...all.at(-1),timestamp:'bad'}]);
+reject('timestamp local day mismatch',[...all.slice(0,-1),{...all.at(-1),timestamp:day(2)+'T01:00:00Z'}]);
+reject('future day',all,{asOf:day(2)});
+reject('batch limit',all,{...opts,maxDays:1});
+reject('missing market',[...all.slice(0,-1),{...all.at(-1),markets:[]}]);
+reject('out of order',[...baseline,...b,...a]);
+reject('invalid calendar date',[...all.slice(0,-1),{...all.at(-1),date:'2026-11-31'}]);
