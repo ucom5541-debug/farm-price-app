@@ -1,0 +1,178 @@
+name: Staging History Catch-up 82.9.18
+on:
+  push:
+    branches: [test/history-catchup-82-9-17]
+    paths: ['.github/workflows/staging-history-catchup.yml', 'server/history-catchup.mjs', 'server/history-catchup.test.mjs']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: staging-history-catchup-82-9-18
+  cancel-in-progress: false
+env:
+  RELEASE_BRANCH: test/auto-sync-release-20261122
+jobs:
+  validate:
+    if: github.repository == 'ucom5541-debug/farm-price-app' && github.ref == 'refs/heads/test/history-catchup-82-9-17'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      main_sha: ${{ steps.plan.outputs.main_sha }}
+      release_sha: ${{ steps.plan.outputs.release_sha }}
+      changed: ${{ steps.plan.outputs.changed }}
+      day: ${{ steps.plan.outputs.day }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Run saved Node tests
+        run: |
+          node --check server/history-catchup.mjs
+          node --test server/history-catchup.test.mjs
+      - name: Pin source and validate complete real backlog
+        id: plan
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REF" = refs/heads/test/history-catchup-82-9-17
+          test "$RELEASE_BRANCH" = test/auto-sync-release-20261122
+          git fetch origin refs/heads/main:refs/remotes/origin/main "refs/heads/$RELEASE_BRANCH:refs/remotes/origin/$RELEASE_BRANCH"
+          main=$(git rev-parse refs/remotes/origin/main)
+          release=$(git rev-parse "refs/remotes/origin/$RELEASE_BRANCH")
+          test "$(git rev-parse "$release:server/server.js")" = d581ad982699cc53c27cd593a0b296a72f012126
+          test "$(git rev-parse "$main:server/server.js")" = d581ad982699cc53c27cd593a0b296a72f012126
+          git show "$main:server/price-history.json" > "$RUNNER_TEMP/upstream.json"
+          git show "$release:server/price-history.json" > "$RUNNER_TEMP/baseline.json"
+          echo "main_sha=$main" >> "$GITHUB_OUTPUT"
+          echo "release_sha=$release" >> "$GITHUB_OUTPUT"
+          export AS_OF=$(TZ=Asia/Bangkok date +%F)
+          echo "day=$AS_OF" >> "$GITHUB_OUTPUT"
+          node --input-type=module <<'NODE'
+          import fs from 'node:fs';
+          import assert from 'node:assert/strict';
+          import {planHistoryCatchUp} from './server/history-catchup.mjs';
+          const temp=process.env.RUNNER_TEMP;
+          const baseline=JSON.parse(fs.readFileSync(temp+'/baseline.json'));
+          const upstream=JSON.parse(fs.readFileSync(temp+'/upstream.json'));
+          const result=planHistoryCatchUp(baseline,upstream,{asOf:process.env.AS_OF});
+          assert.deepEqual(result.candidate,upstream);
+          if(result.appended) assert.throws(()=>planHistoryCatchUp(baseline,upstream.slice(0,-1),{asOf:process.env.AS_OF}));
+          assert.equal(planHistoryCatchUp(upstream,upstream,{asOf:process.env.AS_OF}).status,'no_changes');
+          const {candidate,...report}=result;
+          console.log(JSON.stringify(report));
+          fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY,'### Validated catch-up\n\x60'+JSON.stringify(report)+'\x60\n');
+          fs.appendFileSync(process.env.GITHUB_OUTPUT,'changed='+String(result.appended>0)+'\n');
+          NODE
+  publish-staging:
+    needs: validate
+    if: github.repository == 'ucom5541-debug/farm-price-app' && github.ref == 'refs/heads/test/history-catchup-82-9-17' && needs.validate.outputs.changed == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    outputs:
+      published_sha: ${{ steps.push.outputs.sha }}
+    env:
+      MAIN_SHA: ${{ needs.validate.outputs.main_sha }}
+      RELEASE_SHA: ${{ needs.validate.outputs.release_sha }}
+      AS_OF: ${{ needs.validate.outputs.day }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Recheck exact heads and immutable source data
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REF" = refs/heads/test/history-catchup-82-9-17
+          test "$RELEASE_BRANCH" = test/auto-sync-release-20261122
+          test "$RELEASE_BRANCH" != main
+          git fetch origin refs/heads/main:refs/remotes/origin/main "refs/heads/$RELEASE_BRANCH:refs/remotes/origin/$RELEASE_BRANCH"
+          test "$(git rev-parse refs/remotes/origin/main)" = "$MAIN_SHA"
+          test "$(git rev-parse "refs/remotes/origin/$RELEASE_BRANCH")" = "$RELEASE_SHA"
+          test "$(git rev-parse "$RELEASE_SHA:server/server.js")" = d581ad982699cc53c27cd593a0b296a72f012126
+          test "$(git rev-parse "$MAIN_SHA:server/server.js")" = d581ad982699cc53c27cd593a0b296a72f012126
+          git show "$MAIN_SHA:server/price-history.json" > "$RUNNER_TEMP/upstream.json"
+          git show "$RELEASE_SHA:server/price-history.json" > "$RUNNER_TEMP/baseline.json"
+          node --input-type=module <<'NODE'
+          import fs from 'node:fs';
+          import assert from 'node:assert/strict';
+          import {planHistoryCatchUp} from './server/history-catchup.mjs';
+          const temp=process.env.RUNNER_TEMP;
+          const old=JSON.parse(fs.readFileSync(temp+'/baseline.json'));
+          const next=JSON.parse(fs.readFileSync(temp+'/upstream.json'));
+          const result=planHistoryCatchUp(old,next,{asOf:process.env.AS_OF});
+          assert.equal(result.status,'ready');
+          assert.deepEqual(result.candidate,next);
+          NODE
+          git checkout --detach "$RELEASE_SHA"
+          cp "$RUNNER_TEMP/upstream.json" server/price-history.json
+          git add -- server/price-history.json
+          git diff --cached --check
+          test "$(git diff --cached --name-only)" = server/price-history.json
+          test "$(git rev-parse :server/price-history.json)" = "$(git rev-parse "$MAIN_SHA:server/price-history.json")"
+          git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' commit -m 'test: gap-aware staging history catch-up 82.9.18'
+      - name: Fast-forward staging only
+        id: push
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$RELEASE_BRANCH" = test/auto-sync-release-20261122
+          test "$(git rev-parse HEAD^)" = "$RELEASE_SHA"
+          test "$(git ls-remote origin refs/heads/main | cut -f1)" = "$MAIN_SHA"
+          test "$(git ls-remote origin "refs/heads/$RELEASE_BRANCH" | cut -f1)" = "$RELEASE_SHA"
+          git -c 'credential.helper=!f() { echo username=x-access-token; echo password="$GH_TOKEN"; }; f' push origin "HEAD:refs/heads/$RELEASE_BRANCH"
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+  verify-staging:
+    needs: [validate,publish-staging]
+    if: ${{ always() && github.repository == 'ucom5541-debug/farm-price-app' && github.ref == 'refs/heads/test/history-catchup-82-9-17' && needs.validate.result == 'success' && (needs.publish-staging.result == 'success' || (needs.validate.outputs.changed == 'false' && needs.publish-staging.result == 'skipped')) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.publish-staging.outputs.published_sha || needs.validate.outputs.release_sha }}
+          persist-credentials: false
+      - name: Verify ten live Staging history APIs against pinned release
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import json,time,urllib.request,concurrent.futures,os
+          from pathlib import Path
+          from datetime import datetime
+          from zoneinfo import ZoneInfo
+          history=json.loads(Path('server/price-history.json').read_text())
+          crops=('shallot','kale','pakchoi','chili','coriander','cucumber','longbean','celery','morningglory','cabbage')
+          base='https://farm-price-auto-release-staging.onrender.com'
+          def day(row):
+              return datetime.fromisoformat(row['timestamp'].replace('Z','+00:00')).astimezone(ZoneInfo('Asia/Bangkok')).date().isoformat()
+          expected={c:sorted({day(r) for r in history if r['crop']==c}) for c in crops}
+          def check(c):
+              with urllib.request.urlopen(base+'/api/history?crop='+c,timeout=20) as response:
+                  assert response.status==200
+                  j=json.load(response)
+              assert j['status']=='ok'
+              dates=[r['date'] for r in j['data']]
+              assert j['count']==len(dates)==len(expected[c]), (c,'count mismatch')
+              assert sorted(dates)==expected[c], (c,'date mismatch')
+          for attempt in range(24):
+              try:
+                  with concurrent.futures.ThreadPoolExecutor(max_workers=5) as pool:
+                      list(pool.map(check,crops))
+                  print('PASS all ten Staging APIs, history records:',len(history),'latest:',history[-1]['date'])
+                  with open(os.environ['GITHUB_STEP_SUMMARY'],'a') as f:
+                      f.write('Verified 10 Staging API date sets; records: '+str(len(history))+'; latest: '+history[-1]['date']+'\n')
+                  break
+              except Exception as e:
+                  print('Attempt',attempt+1,str(e))
+                  if attempt==23: raise
+                  time.sleep(8)
+          PY
