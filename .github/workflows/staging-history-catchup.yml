@@ -160,7 +160,15 @@ jobs:
                   assert response.status==200
                   j=json.load(response)
               assert j['status']=='ok'
-              dates=[r['date'] for r in j['data']]
+              assert isinstance(j['data'],list) and j['data'], (c,'empty history')
+              dates=[]
+              for row in j['data']:
+                  assert row.get('crop')==c, (c,'crop mismatch')
+                  observed=day(row)
+                  if 'date' in row:
+                      assert row['date']==observed, (c,'explicit date disagrees with Bangkok timestamp')
+                  dates.append(observed)
+              assert len(set(dates))==len(dates), (c,'duplicate daily view')
               assert j['count']==len(dates)==len(expected[c]), (c,'count mismatch')
               assert sorted(dates)==expected[c], (c,'date mismatch')
           for attempt in range(24):
