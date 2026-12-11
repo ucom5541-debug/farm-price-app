@@ -1,0 +1,93 @@
+name: Production read-only verification 82.9.20
+on:
+  push:
+    branches: [test/production-verify-82-9-20]
+    paths: ['.github/workflows/production-readonly-verify.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: production-readonly-verification
+  cancel-in-progress: false
+jobs:
+  verify-live:
+    if: github.repository == 'ucom5541-debug/farm-price-app' && github.ref == 'refs/heads/test/production-verify-82-9-20'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 8f5adc5114df0ca9a5f5a547d435a4f3871289d7
+          persist-credentials: false
+      - name: Verify live Production history for all ten crops
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = 8f5adc5114df0ca9a5f5a547d435a4f3871289d7
+          test "$(git hash-object server/price-history.json)" = 81265ada3498abd784aa71d27fdcb983cdbd1ddf
+          python3 - <<'PY'
+          import json, time, urllib.request, concurrent.futures, os
+          from pathlib import Path
+          from datetime import datetime
+          from zoneinfo import ZoneInfo
+          backend='https://farm-price-app.onrender.com'
+          frontend='https://farm-dashboard-web.onrender.com'
+          crops=('shallot','kale','pakchoi','chili','coriander','cucumber','longbean','celery','morningglory','cabbage')
+          history=json.loads(Path('server/price-history.json').read_text(encoding='utf-8'))
+          assert len(history)==1054
+          latest='2026-12-09'
+          def day(row):
+              return datetime.fromisoformat(row['timestamp'].replace('Z','+00:00')).astimezone(ZoneInfo('Asia/Bangkok')).date().isoformat()
+          expected={c:sorted({day(r) for r in history if r['crop']==c}) for c in crops}
+          def get(url):
+              request=urllib.request.Request(url,headers={'Cache-Control':'no-cache','User-Agent':'FarmDashboardReadOnlyVerification/1.0'})
+              with urllib.request.urlopen(request,timeout=30) as response:
+                  assert response.status==200, (url,response.status)
+                  return response.read()
+          def check(c):
+              result=json.loads(get(backend+'/api/history?crop='+c))
+              assert result['status']=='ok', (c,'status')
+              rows=result['data']
+              assert isinstance(rows,list) and rows, (c,'empty')
+              dates=[]
+              for r in rows:
+                  assert r['crop']==c, (c,'crop mismatch')
+                  d=day(r)
+                  if 'date' in r:
+                      assert r['date']==d, (c,'date disagrees with timestamp')
+                  dates.append(d)
+              assert result['count']==len(rows)==len(expected[c]), (c,'count mismatch',result['count'],len(expected[c]))
+              assert sorted(dates)==expected[c] and len(set(dates))==len(dates), (c,'date mismatch')
+              assert max(dates)==latest, (c,'latest mismatch')
+              actual=rows[dates.index(latest)]
+              original=next(r for r in history if r['crop']==c and r.get('date')==latest)
+              observed={m['market']:m for m in original['markets']}
+              assert isinstance(actual.get('markets'),list) and actual['markets'], (c,'no latest market')
+              names=set()
+              for m in actual['markets']:
+                  name=m['market']
+                  assert name not in names and name in observed, (c,'unexpected market')
+                  names.add(name)
+                  for key in ('min','max','mid','unit'):
+                      assert m.get(key)==observed[name].get(key), (c,name,key,'value mismatch')
+              assert actual['sourceCount']==len(names), (c,'source count')
+              return c,len(rows),max(dates),len(names)
+          # Only GET requests; never call a save or update endpoint.
+          for attempt in range(6):
+              try:
+                  assert json.loads(get(backend+'/'))['status']=='ok'
+                  html=get(frontend).decode('utf-8')
+                  assert '<html' in html.lower() and '<script' in html.lower(), 'Frontend shell missing'
+                  with concurrent.futures.ThreadPoolExecutor(max_workers=5) as pool:
+                      report=list(pool.map(check,crops))
+                  for row in report:
+                      print('PASS',*row)
+                  print('PASS Production 10/10; source records 1054; latest',latest,'; frontend HTML reachable')
+                  with open(os.environ['GITHUB_STEP_SUMMARY'],'a') as f:
+                      f.write('Production read-only API verification: 10/10 crops, latest '+latest+', pinned source records 1054. Frontend HTML reachable.\n')
+                  break
+              except Exception as e:
+                  print('Attempt',attempt+1,repr(e))
+                  if attempt==5: raise
+                  time.sleep(8)
+          PY
