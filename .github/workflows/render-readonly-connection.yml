@@ -1,0 +1,44 @@
+name: Render read-only connection 82.9.20.4
+on:
+  push:
+    branches: [test/production-auto-release-82-9-20]
+    paths: ['.github/workflows/render-readonly-connection.yml']
+  workflow_dispatch:
+permissions: {}
+jobs:
+  check-connection:
+    if: github.repository == 'ucom5541-debug/farm-price-app' && github.ref == 'refs/heads/test/production-auto-release-82-9-20'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check scoped Render credential using GET only
+        env:
+          RENDER_KEY: ${{ secrets.RENDER_PRODUCTION_API_KEY }}
+        shell: bash
+        run: |
+          set +x
+          node --input-type=module <<'NODE'
+          import assert from 'node:assert/strict';
+          const key=process.env.RENDER_KEY;
+          if(!key)throw Error('Expected repository secret is missing or unavailable');
+          const id='srv-dajd485g1s2s73a9r850';
+          const base='https://api.render.com/v1/services/'+id;
+          async function read(suffix){
+            const response=await fetch(base+suffix,{method:'GET',redirect:'error',headers:{Authorization:'Bearer '+key,Accept:'application/json'},signal:AbortSignal.timeout(20000)});
+            if(!response.ok)throw Error('Render GET '+(suffix?'deployment information':'service information')+' HTTP '+response.status);
+            return response.json();
+          }
+          const service=await read('');
+          assert.equal(service.id,id,'Unexpected service ID');
+          assert.equal(service.name,'farm-price-app','Unexpected service name');
+          assert.equal(service.branch,'main','Unexpected service branch');
+          assert.equal(service.autoDeploy,'no','Native auto-deploy must remain off');
+          console.log('PASS service read; expected production service; native auto-deploy off');
+          const list=await read('/deploys?limit=1');
+          assert.ok(Array.isArray(list)&&list.length,'No deployment returned');
+          const deploy=list[0].deploy;
+          assert.ok(deploy&&deploy.status==='live','Newest deployment must be live');
+          assert.ok(/^[0-9a-f]{40}$/.test(deploy.commit?.id||''),'Missing deploy commit');
+          console.log('PASS deployment read; latest deployment live; commit '+deploy.commit.id);
+          console.log('PASS Render read-only connection; no deployment or mutation requested');
+          NODE
