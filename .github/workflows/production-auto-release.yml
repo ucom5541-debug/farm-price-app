@@ -1,0 +1,88 @@
+name: Guarded Production Auto Release
+on:
+  push:
+    branches: [test/production-release-final-82-9-20]
+    paths: ['.github/workflows/production-auto-release.yml', 'server/production-release.mjs', 'server/history-catchup.mjs', 'server/history-catchup.test.mjs']
+  workflow_dispatch:
+  workflow_run:
+    workflows: ["Daily Farm Market Prices"]
+    types: [completed]
+    branches: [main]
+permissions:
+  contents: read
+concurrency:
+  group: guarded-production-auto-release
+  cancel-in-progress: false
+jobs:
+  validate-and-backup:
+    if: github.repository == 'ucom5541-debug/farm-price-app' && ((github.event_name == 'push' && github.ref == 'refs/heads/test/production-release-final-82-9-20') || (github.ref == 'refs/heads/main' && vars.FARM_PRODUCTION_AUTO_RELEASE == 'enabled' && (github.event_name == 'workflow_dispatch' || (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.head_branch == 'main' && github.event.workflow_run.head_repository.full_name == github.repository))))
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      changed: ${{ steps.plan.outputs.changed }}
+    env:
+      RELEASE_MODE: ${{ github.event_name == 'push' && 'dry-run' || 'live' }}
+      ENABLE_RELEASE: ${{ vars.FARM_PRODUCTION_AUTO_RELEASE }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Test saved append-only planner and release syntax
+        run: |
+          node --test server/history-catchup.test.mjs
+          node --check server/production-release.mjs
+      - name: Prove release guards reject disabled and dry-run publish
+        if: github.event_name == 'push'
+        shell: bash
+        run: |
+          set -euo pipefail
+          if RELEASE_MODE=dry-run node server/production-release.mjs publish > "$RUNNER_TEMP/dry-denied.log" 2>&1; then exit 1; fi
+          grep -F 'Live mode required' "$RUNNER_TEMP/dry-denied.log"
+          if RELEASE_MODE=live GITHUB_REF=refs/heads/main GITHUB_EVENT_NAME=workflow_dispatch ENABLE_RELEASE=disabled node server/production-release.mjs publish > "$RUNNER_TEMP/disabled-denied.log" 2>&1; then exit 1; fi
+          grep -F 'Release switch is disabled' "$RUNNER_TEMP/disabled-denied.log"
+          test "$(git rev-parse HEAD:server/price-history.json)" = "$(git rev-parse 41967f3543b0c379b9f49abb9a7887340061fc6c:server/price-history.json)"
+          echo 'PASS guards and unchanged history blob'
+      - name: Verify source, live baseline and prepare exact backup
+        id: plan
+        env:
+          RENDER_KEY: ${{ github.ref == 'refs/heads/main' && secrets.RENDER_PRODUCTION_API_KEY || '' }}
+        run: node server/production-release.mjs plan
+      - name: Preserve both histories and manifest before any deployment
+        uses: actions/upload-artifact@v4
+        with:
+          name: production-release-backup
+          path: ${{ runner.temp }}/production-release-backup/
+          if-no-files-found: error
+          retention-days: 30
+  deploy-exact-commit:
+    needs: validate-and-backup
+    if: github.repository == 'ucom5541-debug/farm-price-app' && github.ref == 'refs/heads/main' && vars.FARM_PRODUCTION_AUTO_RELEASE == 'enabled' && (github.event_name == 'workflow_dispatch' || (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.head_branch == 'main' && github.event.workflow_run.head_repository.full_name == github.repository)) && needs.validate-and-backup.outputs.changed == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      RELEASE_MODE: live
+      ENABLE_RELEASE: ${{ vars.FARM_PRODUCTION_AUTO_RELEASE }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: actions/download-artifact@v4
+        with:
+          name: production-release-backup
+          path: ${{ runner.temp }}/production-release-backup
+      - name: Fetch validated source refs
+        run: git fetch --no-tags origin refs/heads/main:refs/remotes/origin/main
+      - name: Recheck backup and exact heads; deploy and verify API
+        env:
+          RENDER_KEY: ${{ secrets.RENDER_PRODUCTION_API_KEY }}
+        run: node server/production-release.mjs publish
